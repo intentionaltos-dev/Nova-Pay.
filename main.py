@@ -1,12 +1,10 @@
 import asyncio
-import hashlib
-import json
 import logging
 import os
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
 
+import aiosqlite
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -14,11 +12,7 @@ from telegram import (
 )
 from telegram.constants import ParseMode
 from telegram.error import (
-    TelegramError,
-    RetryAfter,
-    Forbidden,
-    BadRequest,
-    NetworkError,
+    TelegramError, RetryAfter, Forbidden, BadRequest, NetworkError,
 )
 from telegram.ext import (
     Application,
@@ -29,11 +23,11 @@ from telegram.ext import (
 )
 
 # ---------------------------------------------------------------------------
-# Configuration — all secrets come from Railway environment variables.
+# Configuration
 # ---------------------------------------------------------------------------
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-ADMIN_ID_RAW = os.getenv("ADMIN_ID", "")
-POST_CHANNEL_ID_RAW = os.getenv("POST_CHANNEL_ID", "")
+DB_PATH = "./novapay.db"
+REGISTRATION_URL = "https://novakki.in/register?invite=cf4oov"
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -45,506 +39,391 @@ if not TOKEN:
     logger.critical("TELEGRAM_BOT_TOKEN is not set. Set it in Railway Variables.")
     raise SystemExit(1)
 
-try:
-    ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW else None
-except ValueError:
-    logger.critical("ADMIN_ID must be an integer Telegram user ID.")
-    raise SystemExit(1)
-
-try:
-    POST_CHANNEL_ID = int(POST_CHANNEL_ID_RAW) if POST_CHANNEL_ID_RAW else None
-except ValueError:
-    logger.critical("POST_CHANNEL_ID must be a numeric chat ID (e.g. -1001234567890).")
-    raise SystemExit(1)
-
-POST_INTERVAL_SECONDS = 600  # 10 minutes
-STATE_FILE = Path("novapay_state.json")
-JOB_NAME = "novapay_autopost"
+# Timings (seconds)
+DELAY_ATGPAY = 10
+DELAY_REGISTER_BUTTON = 30
+DELAY_FIRST_REMINDER = 240      # 4 minutes
+REMINDER_INTERVAL = 600         # 10 minutes
+TICKER_INTERVAL = 30            # seconds
 
 # ---------------------------------------------------------------------------
-# Content library — evergreen educational posts. No statistics, news, or
-# profit claims. Each entry is a distinct, self-contained lesson.
+# Translations
 # ---------------------------------------------------------------------------
-POSTS = [
-    {
-        "title": "🔐 What makes a strong password?",
-        "body": (
-            "A strong password is long (12+ characters), unique to each account, "
-            "and combines unrelated words or characters. Length matters more than "
-            "complexity. Use a password manager so you never reuse a password "
-            "across sites. If one site is breached, reused passwords let attackers "
-            "try the same credentials elsewhere — a practice known as credential "
-            "stuffing."
+T = {
+    "en": {
+        "choose_language": "Choose your Language",
+        "welcome": (
+            "Nice to have you here! Would you like to explore an earning "
+            "opportunity of up to ₹50,000?"
         ),
-        "category": "Cybersecurity",
-    },
-    {
-        "title": "🎣 How to spot a phishing message",
-        "body": (
-            "Phishing messages often create urgency ('Your account will be closed'), "
-            "ask you to click a link, or request login codes. Check the sender "
-            "address carefully, hover over links before tapping, and never share "
-            "one-time codes. Legitimate services rarely ask for passwords by email "
-            "or chat. When in doubt, open the service directly instead of using the "
-            "link."
+        "btn_yes": "Yes, I want",
+        "btn_no": "No, I have enough",
+        "goodbye": (
+            "Thank you for your time. If you change your mind, send /start "
+            "any time to begin again."
         ),
-        "category": "Fraud prevention",
-    },
-    {
-        "title": "💳 Debit vs. credit: what is the difference?",
-        "body": (
-            "A debit card spends money already in your account. A credit card "
-            "borrows money up to a limit and must be repaid. Debit limits spending "
-            "to your balance, while credit can help build a credit history if you "
-            "pay in full and on time. Credit cards may also offer stronger dispute "
-            "protections in some jurisdictions. Neither is universally 'better' — "
-            "the right choice depends on your habits."
+        "atgpay": (
+            "<b>Welcome to ATG Pay!</b>\n\n"
+            "Our platform provides transactions in Indian Rupees (INR) and "
+            "USDT, with a <b>4% transaction fee</b>.\n\n"
+            "Our currently specified platform conversion quote is "
+            "<b>1 USDT = ₹108.50</b>. This is ATG Pay's quoted conversion "
+            "rate at the time of writing; confirm the live rate on the "
+            "registration page before transacting.\n\n"
+            "We aim to provide fast transactions and 24/7 customer support.\n\n"
+            "To access the service, please complete registration."
         ),
-        "category": "Financial literacy",
-    },
-    {
-        "title": "🧾 Why you should read terms before accepting",
-        "body": (
-            "Terms of service and privacy policies explain what data a service "
-            "collects, how it is used, and what rights you give up. Look for "
-            "sections on data sharing, cancellation, refunds, and dispute "
-            "resolution. You do not need to read every word, but scanning headings "
-            "for these topics takes a minute and can prevent unpleasant surprises."
+        "btn_register": "Click to Register",
+        "register_note": (
+            "The button below opens ATG Pay's registration page. The link "
+            "includes an invite code, which attributes your registration to "
+            "this bot."
         ),
-        "category": "Digital rights",
-    },
-    {
-        "title": "🌐 Public Wi-Fi safety basics",
-        "body": (
-            "On public Wi-Fi, avoid logging into sensitive accounts unless you use "
-            "a trusted VPN. Prefer HTTPS sites (look for the padlock), turn off "
-            "file sharing, and forget the network when you leave. Attackers on the "
-            "same network can sometimes intercept unencrypted traffic. Mobile data "
-            "or a personal hotspot is often safer for banking and email."
+        "reminder_1": (
+            "Hello! Have you registered? If not, register now using the "
+            "button below."
         ),
-        "category": "Internet safety",
-    },
-    {
-        "title": "🪙 Crypto basics: wallets and keys",
-        "body": (
-            "A crypto wallet does not 'store' coins — it stores keys that prove "
-            "ownership on a blockchain. A public address receives funds; a private "
-            "key or seed phrase controls them. Whoever holds the seed phrase "
-            "controls the funds. Never share a seed phrase, and treat any request "
-            "for it as a scam. This is general education, not investment advice."
+        "reminder_n": (
+            "Friendly reminder: you can complete your ATG Pay registration "
+            "using the button below. Use Stop Reminders to opt out."
         ),
-        "category": "Cryptocurrency education",
-    },
-    {
-        "title": "📱 App permissions: less is more",
-        "body": (
-            "When an app requests access to your contacts, microphone, location, or "
-            "photos, ask whether that access is necessary for the app’s core "
-            "function. A flashlight app does not need your contacts. Review "
-            "permissions in your phone settings periodically and revoke access "
-            "that no longer makes sense."
+        "btn_stop_reminders": "Stop Reminders",
+        "reminders_stopped": "Reminders stopped. Send /start to begin again.",
+        "help": (
+            "<b>Commands</b>\n"
+            "/start — Begin onboarding\n"
+            "/help — This message\n"
+            "/about — About NovaPay\n"
+            "/language — Change language"
         ),
-        "category": "Online privacy",
-    },
-    {
-        "title": "🧠 Social engineering: the human firewall",
-        "body": (
-            "Social engineering manipulates people rather than software. Common "
-            "tactics include impersonating support staff, offering prizes, or "
-            "pretending to be a colleague in a hurry. Slow down when someone "
-            "pressures you to act immediately. Verify identity through a separate, "
-            "known channel before sharing information or moving money."
+        "about": (
+            "<b>About NovaPay</b>\n\n"
+            "NovaPay provides information about the ATG Pay digital payments "
+            "platform and helps users reach its registration page. NovaPay is "
+            "not a bank, payment processor, or investment platform."
         ),
-        "category": "Cybersecurity",
+        "language_changed": "Language updated.",
+        "error": "Something went wrong. Please try again later.",
     },
-    {
-        "title": "💸 Understanding interest on savings",
-        "body": (
-            "Interest is the cost of borrowing money or the reward for saving it. "
-            "On savings, compound interest means you earn interest on interest over "
-            "time. The frequency of compounding and the annual rate both affect the "
-            "final amount. Compare the annual percentage yield (APY) rather than "
-            "the nominal rate when comparing savings products."
+    "hi": {
+        "choose_language": "अपनी भाषा चुनें",
+        "welcome": (
+            "आपका स्वागत है! क्या आप ₹50,000 तक की कमाई के अवसर के बारे "
+            "में जानना चाहेंगे?"
         ),
-        "category": "Financial literacy",
-    },
-    {
-        "title": "🔁 Two-factor authentication (2FA) explained",
-        "body": (
-            "2FA adds a second proof of identity beyond a password — often a code "
-            "from an app or a hardware key. App-based codes and hardware keys are "
-            "generally safer than SMS codes, which can be intercepted. Enable 2FA "
-            "on email, banking, and social accounts first; email is often the "
-            "recovery path for everything else."
+        "btn_yes": "हाँ, मुझे चाहिए",
+        "btn_no": "नहीं, मेरे पास पर्याप्त है",
+        "goodbye": (
+            "आपके समय के लिए धन्यवाद। यदि आप अपना मन बदलें, तो दोबारा "
+            "शुरू करने के लिए /start भेजें।"
         ),
-        "category": "Cybersecurity",
-    },
-    {
-        "title": "🧐 How to check a website before entering data",
-        "body": (
-            "Check the domain name carefully — attackers use lookalike characters "
-            "and extra words. Look for HTTPS, but remember that HTTPS alone does "
-            "not prove a site is honest. Search for independent reviews, look for a "
-            "physical address or contact page, and be cautious of sites that ask "
-            "for more information than the service requires."
+        "atgpay": (
+            "<b>ATG Pay में आपका स्वागत है!</b>\n\n"
+            "हमारा प्लेटफ़ॉर्म भारतीय रुपये (INR) और USDT में लेनदेन प्रदान "
+            "करता है, जिसमें <b>4% ट्रांजैक्शन फीस</b> है।\n\n"
+            "हमारा वर्तमान में निर्दिष्ट प्लेटफ़ॉर्म रूपांतरण कोट है "
+            "<b>1 USDT = ₹108.50</b>। यह लिखे जाने के समय ATG Pay का कोट "
+            "किया गया रूपांतरण दर है; लेनदेन से पहले रजिस्ट्रेशन पेज पर "
+            "लाइव दर की पुष्टि करें।\n\n"
+            "हमारा लक्ष्य तेज़ लेनदेन और 24/7 ग्राहक सहायता प्रदान करना है।\n\n"
+            "सेवा का उपयोग करने के लिए, कृपया रजिस्ट्रेशन पूरा करें।"
         ),
-        "category": "Online payment safety",
-    },
-    {
-        "title": "📊 Needs vs. wants in budgeting",
-        "body": (
-            "A simple budget starts by separating needs (housing, food, utilities, "
-            "transport) from wants (entertainment, upgrades, non-essential "
-            "subscriptions). Cover needs first, then allocate a planned amount to "
-            "wants and savings. Tracking spending for one month often reveals "
-            "small recurring costs that add up."
+        "btn_register": "रजिस्टर करने के लिए क्लिक करें",
+        "register_note": (
+            "नीचे दिया गया बटन ATG Pay के रजिस्ट्रेशन पेज को खोलता है। "
+            "लिंक में एक इनवाइट कोड शामिल है, जो आपके रजिस्ट्रेशन को इस "
+            "बॉट से जोड़ता है।"
         ),
-        "category": "Financial literacy",
+        "reminder_1": (
+            "नमस्ते! क्या आपने रजिस्ट्रेशन किया है? यदि नहीं, तो नीचे "
+            "दिए गए बटन का उपयोग करके अभी रजिस्टर करें।"
+        ),
+        "reminder_n": (
+            "याद दिलाना: आप नीचे दिए गए बटन का उपयोग करके अपना ATG Pay "
+            "रजिस्ट्रेशन पूरा कर सकते हैं। बंद करने के लिए 'रिमाइंडर "
+            "रोकें' दबाएँ।"
+        ),
+        "btn_stop_reminders": "रिमाइंडर रोकें",
+        "reminders_stopped": "रिमाइंडर रोक दिए गए हैं। दोबारा शुरू करने के लिए /start भेजें।",
+        "help": (
+            "<b>कमांड</b>\n"
+            "/start — शुरू करें\n"
+            "/help — यह संदेश\n"
+            "/about — NovaPay के बारे में\n"
+            "/language — भाषा बदलें"
+        ),
+        "about": (
+            "<b>NovaPay के बारे में</b>\n\n"
+            "NovaPay ATG Pay डिजिटल पेमेंट प्लेटफ़ॉर्म के बारे में जानकारी "
+            "देता है और उपयोगकर्ताओं को उसके रजिस्ट्रेशन पेज तक पहुँचने "
+            "में मदद करता है। NovaPay कोई बैंक, पेमेंट प्रोसेसर या निवेश "
+            "प्लेटफ़ॉर्म नहीं है।"
+        ),
+        "language_changed": "भाषा अपडेट हो गई।",
+        "error": "कुछ गलत हो गया। कृपया बाद में पुनः प्रयास करें।",
     },
-]
+}
+
+def tr(lang: str, key: str) -> str:
+    return T.get(lang, T["en"]).get(key, T["en"].get(key, key))
 
 # ---------------------------------------------------------------------------
-# Persistent state helpers
+# Database
 # ---------------------------------------------------------------------------
-def load_state() -> dict:
-    if STATE_FILE.exists():
-        try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
-            logger.warning("Could not read state file: %s", exc)
-    return {"last_hash": None, "last_posted_at": None, "posting_enabled": True}
+CREATE_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    lang TEXT DEFAULT 'en',
+    stage TEXT DEFAULT 'new',
+    interested INTEGER DEFAULT 0,
+    blocked INTEGER DEFAULT 0,
+    reminders_active INTEGER DEFAULT 0,
+    next_reminder_at TEXT,
+    first_reminder_sent INTEGER DEFAULT 0,
+    created_at TEXT
+);
+"""
 
+async def db_init() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript(CREATE_SQL)
+        await db.commit()
+    logger.info("DB ready at %s", DB_PATH)
 
-def save_state(state: dict) -> None:
-    try:
-        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    except OSError as exc:
-        logger.error("Could not write state file: %s", exc)
-
-
-def content_hash(post: dict) -> str:
-    raw = f"{post['title']}|{post['body']}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:16]
-
-
-def pick_next_post(state: dict) -> dict:
-    """Return a post whose hash differs from the last published hash."""
-    last = state.get("last_hash")
-    for post in POSTS:
-        if content_hash(post) != last:
-            return post
-    return POSTS[0]  # fallback; all posts were already published
-
-
-# ---------------------------------------------------------------------------
-# Core publishing logic
-# ---------------------------------------------------------------------------
-async def send_educational_post(
-    application: Application, state: dict, manual: bool = False
-) -> bool:
-    """
-    Send one educational post to POST_CHANNEL_ID.
-    Returns True if a post was sent, False otherwise.
-    """
-    if not POST_CHANNEL_ID:
-        logger.warning(
-            "POST_CHANNEL_ID is not configured. "
-            "Set it to a channel or group ID where the bot is an administrator."
+async def db_upsert_user(user_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, created_at) VALUES (?, ?)",
+            (user_id, datetime.now(timezone.utc).isoformat()),
         )
-        return False
+        await db.commit()
 
-    if not state.get("posting_enabled", True) and not manual:
-        logger.info("Automatic posting is disabled. Skipping scheduled post.")
-        return False
+async def db_set(user_id: int, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    vals = list(fields.values()) + [user_id]
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(f"UPDATE users SET {cols} WHERE user_id=?", vals)
+        await db.commit()
 
-    post = pick_next_post(state)
-    text = (
-        f"<b>{post['title']}</b>\n\n"
-        f"{post['body']}\n\n"
-        f"<i>Category: {post['category']} · Educational content only, not financial advice.</i>"
-    )
-
-    try:
-        await application.bot.send_message(
-            chat_id=POST_CHANNEL_ID,
-            text=text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-    except RetryAfter as exc:
-        delay = int(exc.retry_after) + 1
-        logger.warning("Rate limited by Telegram. Retrying in %s seconds.", delay)
-        await asyncio.sleep(delay)
-        try:
-            await application.bot.send_message(
-                chat_id=POST_CHANNEL_ID,
-                text=text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-        except TelegramError as retry_exc:
-            logger.error("Retry failed: %s", retry_exc)
-            return False
-    except Forbidden:
-        logger.error(
-            "Bot is not allowed to post in chat %s. "
-            "Make sure the bot is an administrator with post permissions.",
-            POST_CHANNEL_ID,
-        )
-        return False
-    except BadRequest as exc:
-        logger.error("Bad request while posting: %s", exc)
-        return False
-    except NetworkError as exc:
-        logger.error("Network error while posting: %s", exc)
-        return False
-    except TelegramError as exc:
-        logger.error("Telegram error while posting: %s", exc)
-        return False
-
-    state["last_hash"] = content_hash(post)
-    state["last_posted_at"] = datetime.now(timezone.utc).isoformat()
-    save_state(state)
-    logger.info("Published: %s", post["title"])
-    return True
-
-
-async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """JobQueue callback — runs every POST_INTERVAL_SECONDS."""
-    application = context.application
-    state = load_state()
-    await send_educational_post(application, state, manual=False)
-
+async def db_get(user_id: int) -> Optional[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
 
 # ---------------------------------------------------------------------------
-# User-facing handlers
+# Keyboards
+# ---------------------------------------------------------------------------
+def lang_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("English", callback_data="lang_en"),
+        InlineKeyboardButton("हिंदी", callback_data="lang_hi"),
+    ]])
+
+def yes_no_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(tr(lang, "btn_yes"), callback_data="choice_yes"),
+        InlineKeyboardButton(tr(lang, "btn_no"), callback_data="choice_no"),
+    ]])
+
+def register_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(tr(lang, "btn_register"), url=REGISTRATION_URL),
+    ]])
+
+def reminder_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(tr(lang, "btn_register"), url=REGISTRATION_URL)],
+        [InlineKeyboardButton(tr(lang, "btn_stop_reminders"), callback_data="stop_reminders")],
+    ])
+
+# ---------------------------------------------------------------------------
+# Commands
 # ---------------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "👋 Welcome to <b>NovaPay Educational</b>.\n\n"
-        "This bot shares free, practical lessons about financial literacy, "
-        "digital payment safety, cybersecurity, fraud prevention, and online "
-        "privacy.\n\n"
-        "It does <b>not</b> process payments, hold balances, offer investments, "
-        "or promise earnings. Everything here is general education.\n\n"
-        "Use /help to see what you can do."
-    )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "<b>Available commands</b>\n\n"
-        "/start — Welcome and purpose\n"
-        "/help — This message\n"
-        "/about — About NovaPay\n"
-        "/topics — Educational categories\n"
-        "/latest — Show the most recent post\n"
-        "/subscribe — Opt into occasional private updates\n"
-        "/unsubscribe — Stop private updates\n"
-        "/admin — Administrator panel (authorized users only)"
-    )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
-
-
-async def about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "<b>About NovaPay Educational</b>\n\n"
-        "NovaPay is an information-sharing bot. It publishes educational content "
-        "on personal finance literacy, digital safety, and technology. It is not "
-        "a bank, payment processor, wallet, or investment platform.\n\n"
-        "Content is general and educational. It is not personalized financial "
-        "advice. Always consult a qualified professional for decisions that "
-        "affect your money."
-    )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
-
-
-async def topics(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    categories = sorted({post["category"] for post in POSTS})
-    lines = "\n".join(f"• {cat}" for cat in categories)
-    text = f"<b>Topics covered</b>\n\n{lines}\n\nUse /latest to see the most recent post."
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
-
-
-async def latest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    state = load_state()
-    post = pick_next_post(state)
-    text = (
-        f"<b>{post['title']}</b>\n\n"
-        f"{post['body']}\n\n"
-        f"<i>Category: {post['category']} · Educational content only, not financial advice.</i>"
-    )
-    await update.effective_message.reply_text(
-        text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+    await db_upsert_user(update.effective_user.id)
+    await update.message.reply_text(
+        tr("en", "choose_language"), reply_markup=lang_keyboard()
     )
 
-
-async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    # Private updates are stored in memory only; this bot does not run a
-    # broadcast system for ordinary users. Subscription confirms intent.
-    user = update.effective_user
-    context.bot_data.setdefault("subscribers", set()).add(user.id)
-    await update.effective_message.reply_text(
-        "✅ You are subscribed to occasional private educational notes from NovaPay. "
-        "Use /unsubscribe at any time."
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    rec = await db_get(update.effective_user.id) or {}
+    await update.message.reply_text(
+        tr(rec.get("lang", "en"), "help"), parse_mode=ParseMode.HTML
     )
 
-
-async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    context.bot_data.get("subscribers", set()).discard(user.id)
-    await update.effective_message.reply_text(
-        "You have been unsubscribed from private notes. The bot will not message "
-        "you privately unless you contact it first."
+async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    rec = await db_get(update.effective_user.id) or {}
+    await update.message.reply_text(
+        tr(rec.get("lang", "en"), "about"), parse_mode=ParseMode.HTML
     )
 
+async def language_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        tr("en", "choose_language"), reply_markup=lang_keyboard()
+    )
 
 # ---------------------------------------------------------------------------
-# Admin panel
+# Callback router
 # ---------------------------------------------------------------------------
-def is_admin(user_id: int) -> bool:
-    return ADMIN_ID is not None and user_id == ADMIN_ID
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    data = q.data or ""
+    user_id = q.from_user.id
 
-
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if not is_admin(user.id):
-        await update.effective_message.reply_text("⛔ Unauthorized.")
+    if data.startswith("lang_"):
+        lang = "en" if data == "lang_en" else "hi"
+        await db_upsert_user(user_id)
+        await db_set(user_id, lang=lang, stage="lang_chosen")
+        await q.edit_message_text(
+            tr(lang, "welcome"), reply_markup=yes_no_keyboard(lang)
+        )
         return
 
-    state = load_state()
-    status = "enabled" if state.get("posting_enabled", True) else "disabled"
-    last_at = state.get("last_posted_at") or "never"
-    channel = str(POST_CHANNEL_ID) if POST_CHANNEL_ID else "not configured"
+    rec = await db_get(user_id) or {"lang": "en", "stage": "new"}
+    lang = rec.get("lang", "en")
 
-    text = (
-        "<b>Administrator panel</b>\n\n"
-        f"Automatic posting: <b>{status}</b>\n"
-        f"Last posted: {last_at}\n"
-        f"Destination: {channel}\n"
-        f"Interval: every {POST_INTERVAL_SECONDS // 60} minutes\n\n"
-        "Use the buttons below."
-    )
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "▶️ Post now", callback_data="admin_post_now"
-                ),
-                InlineKeyboardButton(
-                    "⏸ Toggle auto", callback_data="admin_toggle"
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    "📊 Status", callback_data="admin_status"
-                ),
-            ],
-        ]
-    )
-    await update.effective_message.reply_text(
-        text, parse_mode=ParseMode.HTML, reply_markup=keyboard
-    )
-
-
-async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-
-    if not is_admin(query.from_user.id):
-        await query.edit_message_text("⛔ Unauthorized.")
+    if data == "choice_no":
+        if rec.get("stage") == "declined":
+            return
+        await db_set(user_id, interested=0, stage="declined", reminders_active=0)
+        await q.edit_message_text(tr(lang, "goodbye"))
         return
 
-    state = load_state()
-    action = query.data
+    if data == "choice_yes":
+        if rec.get("stage") in ("interested", "awaiting_register"):
+            return
+        await db_set(user_id, interested=1, stage="interested")
+        await q.edit_message_text("⏳")
+        context.application.create_task(_onboarding_flow(context, user_id, lang))
+        return
 
-    if action == "admin_post_now":
-        sent = await send_educational_post(context.application, state, manual=True)
-        result = "✅ Posted." if sent else "⚠️ Could not post. Check logs and POST_CHANNEL_ID."
-        await query.edit_message_text(result)
+    if data == "stop_reminders":
+        await db_set(user_id, reminders_active=0)
+        await q.message.reply_text(tr(lang, "reminders_stopped"))
+        return
 
-    elif action == "admin_toggle":
-        state["posting_enabled"] = not state.get("posting_enabled", True)
-        save_state(state)
-        status = "enabled" if state["posting_enabled"] else "disabled"
-        await query.edit_message_text(f"Automatic posting is now <b>{status}</b>.", parse_mode=ParseMode.HTML)
+async def _onboarding_flow(context, user_id: int, lang: str) -> None:
+    await asyncio.sleep(DELAY_ATGPAY)
+    await context.bot.send_message(
+        chat_id=user_id, text=tr(lang, "atgpay"), parse_mode=ParseMode.HTML
+    )
+    await asyncio.sleep(DELAY_REGISTER_BUTTON)
+    await context.bot.send_message(
+        chat_id=user_id,
+        text=tr(lang, "register_note"),
+        reply_markup=register_keyboard(lang),
+    )
+    next_at = datetime.now(timezone.utc).timestamp() + DELAY_FIRST_REMINDER
+    await db_set(
+        user_id,
+        stage="awaiting_register",
+        reminders_active=1,
+        first_reminder_sent=0,
+        next_reminder_at=datetime.fromtimestamp(next_at, timezone.utc).isoformat(),
+    )
 
-    elif action == "admin_status":
-        last_at = state.get("last_posted_at") or "never"
-        status = "enabled" if state.get("posting_enabled", True) else "disabled"
-        channel = str(POST_CHANNEL_ID) if POST_CHANNEL_ID else "not configured"
-        await query.edit_message_text(
-            f"Posting: <b>{status}</b>\nLast: {last_at}\nDestination: {channel}",
-            parse_mode=ParseMode.HTML,
+# ---------------------------------------------------------------------------
+# Reminder ticker
+# ---------------------------------------------------------------------------
+async def ticker(context: ContextTypes.DEFAULT_TYPE) -> None:
+    now = datetime.now(timezone.utc)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT user_id, lang, first_reminder_sent, next_reminder_at "
+            "FROM users WHERE reminders_active=1 AND blocked=0 "
+            "AND next_reminder_at IS NOT NULL"
+        ) as cur:
+            rows = await cur.fetchall()
+
+    for row in rows:
+        try:
+            due = datetime.fromisoformat(row["next_reminder_at"])
+        except (ValueError, TypeError):
+            continue
+        if due > now:
+            continue
+
+        lang = row["lang"]
+        text = (
+            tr(lang, "reminder_1") if row["first_reminder_sent"] == 0
+            else tr(lang, "reminder_n")
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=row["user_id"],
+                text=text,
+                reply_markup=reminder_keyboard(lang),
+            )
+        except Forbidden:
+            await db_set(row["user_id"], blocked=1, reminders_active=0)
+            continue
+        except RetryAfter as e:
+            await asyncio.sleep(int(e.retry_after) + 1)
+            continue
+        except (BadRequest, NetworkError, TelegramError) as e:
+            logger.warning("Reminder to %s failed: %s", row["user_id"], e)
+            continue
+
+        next_at = now.timestamp() + REMINDER_INTERVAL
+        await db_set(
+            row["user_id"],
+            first_reminder_sent=1,
+            next_reminder_at=datetime.fromtimestamp(next_at, timezone.utc).isoformat(),
         )
 
-
 # ---------------------------------------------------------------------------
-# Error handler — keeps internal details out of user replies.
+# Errors
 # ---------------------------------------------------------------------------
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Unhandled exception:", exc_info=context.error)
     if isinstance(update, Update) and update.effective_message:
         try:
-            await update.effective_message.reply_text(
-                "Something went wrong. Please try again later."
-            )
+            await update.effective_message.reply_text(tr("en", "error"))
         except TelegramError:
             pass
 
+# ---------------------------------------------------------------------------
+# Post-init + main
+# ---------------------------------------------------------------------------
+async def post_init(app: Application) -> None:
+    await db_init()
+    logger.warning(
+        "SQLite at %s is inside the container filesystem. Without a Railway "
+        "volume, user state and reminders RESET on every redeploy/restart. "
+        "Mount a volume and change DB_PATH in main.py to persist.",
+        DB_PATH,
+    )
+    app.job_queue.run_repeating(
+        ticker, interval=TICKER_INTERVAL, first=TICKER_INTERVAL, name="ticker"
+    )
+    logger.info("Reminder ticker registered (%ss).", TICKER_INTERVAL)
 
-# ---------------------------------------------------------------------------
-# Application bootstrap
-# ---------------------------------------------------------------------------
-def build_application() -> Application:
-    application = (
+def build_app() -> Application:
+    app = (
         ApplicationBuilder()
         .token(TOKEN)
+        .post_init(post_init)
         .concurrent_updates(False)
         .build()
     )
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(CommandHandler("about", about))
-    application.add_handler(CommandHandler("topics", topics))
-    application.add_handler(CommandHandler("latest", latest))
-    application.add_handler(CommandHandler("subscribe", subscribe))
-    application.add_handler(CommandHandler("unsubscribe", unsubscribe))
-    application.add_handler(CommandHandler("admin", admin_panel))
-    application.add_handler(
-        CallbackQueryHandler(admin_callback, pattern=r"^admin_")
-    )
-    application.add_error_handler(error_handler)
-
-    return application
-
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("about", about_cmd))
+    app.add_handler(CommandHandler("language", language_cmd))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_error_handler(error_handler)
+    return app
 
 def main() -> None:
-    application = build_application()
-
-    # Register the repeating job only once. PTB's JobQueue is backed by
-    # APScheduler's AsyncIOScheduler, so this runs inside the bot's event loop.
-    job_queue = application.job_queue
-    job_queue.run_repeating(
-        scheduled_post_job,
-        interval=POST_INTERVAL_SECONDS,
-        first=10,  # first post 10 seconds after startup
-        name=JOB_NAME,
-    )
-
-    logger.info(
-        "NovaPay starting | interval=%ss | destination=%s",
-        POST_INTERVAL_SECONDS,
-        POST_CHANNEL_ID or "not configured",
-    )
-    # run_polling installs SIGTERM/SIGINT handlers for graceful shutdown.
-    application.run_polling(
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
-    )
-
+    app = build_app()
+    logger.info("NovaPay starting | db=%s | register=%s", DB_PATH, REGISTRATION_URL)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
