@@ -42,9 +42,9 @@ if not TOKEN:
 # Timings (seconds)
 DELAY_WELCOME_INFO = 10
 DELAY_REGISTER_BUTTON = 30
-DELAY_FIRST_REMINDER = 240      # 4 minutes
-REMINDER_INTERVAL = 600         # 10 minutes
-TICKER_INTERVAL = 30            # seconds
+DELAY_FIRST_REMINDER = 240       # 4 minutes before first reminder
+REMINDER_INTERVAL = 1800         # 30 minutes between reminders
+TICKER_INTERVAL = 30             # checks every 30 seconds
 
 # ---------------------------------------------------------------------------
 # Translations
@@ -79,16 +79,12 @@ T = {
             "includes an invite code, which attributes your registration to "
             "this bot."
         ),
-        "reminder_1": (
-            "Hello! Have you registered? If not, register now using the "
-            "button below."
-        ),
-        "reminder_n": (
-            "Friendly reminder: you can complete your NovaPay registration "
-            "using the button below. Use Stop Reminders to opt out."
-        ),
-        "btn_stop_reminders": "Stop Reminders",
-        "reminders_stopped": "Reminders stopped. Send /start to begin again.",
+        # New Chatting Reminders
+        "rem_1": "Hey..",
+        "rem_2": "Hello, are you online?",
+        "rem_3": "You forget something again",
+        "rem_4": "Message admin now to get access and claim free ₹91,245 Indian Rupees (INR)",
+        
         "help": (
             "<b>Commands</b>\n"
             "/start — Begin onboarding\n"
@@ -134,17 +130,12 @@ T = {
             "लिंक में एक इनवाइट कोड शामिल है, जो आपके रजिस्ट्रेशन को इस "
             "बॉट से जोड़ता है।"
         ),
-        "reminder_1": (
-            "नमस्ते! क्या आपने रजिस्ट्रेशन किया है? यदि नहीं, तो नीचे "
-            "दिए गए बटन का उपयोग करके अभी रजिस्टर करें।"
-        ),
-        "reminder_n": (
-            "याद दिलाना: आप नीचे दिए गए बटन का उपयोग करके अपना NovaPay "
-            "रजिस्ट्रेशन पूरा कर सकते हैं। बंद करने के लिए 'रिमाइंडर "
-            "रोकें' दबाएँ।"
-        ),
-        "btn_stop_reminders": "रिमाइंडर रोकें",
-        "reminders_stopped": "रिमाइंडर रोक दिए गए हैं। दोबारा शुरू करने के लिए /start भेजें।",
+        # New Chatting Reminders (Hindi)
+        "rem_1": "अरे..",
+        "rem_2": "हैलो, क्या आप ऑनलाइन हैं?",
+        "rem_3": "आप कुछ भूल गए हैं",
+        "rem_4": "अभी एडमिन को मैसेज करें और मुफ्त ₹91,245 भारतीय रुपये (INR) का दावा करें",
+        
         "help": (
             "<b>कमांड</b>\n"
             "/start — शुरू करें\n"
@@ -179,7 +170,6 @@ CREATE TABLE IF NOT EXISTS users (
     blocked INTEGER DEFAULT 0,
     reminders_active INTEGER DEFAULT 0,
     next_reminder_at TEXT,
-    first_reminder_sent INTEGER DEFAULT 0,
     created_at TEXT
 );
 """
@@ -233,12 +223,6 @@ def register_keyboard(lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton(tr(lang, "btn_register"), url=REGISTRATION_URL),
     ]])
-
-def reminder_keyboard(lang: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(tr(lang, "btn_register"), url=REGISTRATION_URL)],
-        [InlineKeyboardButton(tr(lang, "btn_stop_reminders"), callback_data="stop_reminders")],
-    ])
 
 # ---------------------------------------------------------------------------
 # Commands
@@ -302,11 +286,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         context.application.create_task(_onboarding_flow(context, user_id, lang))
         return
 
-    if data == "stop_reminders":
-        await db_set(user_id, reminders_active=0)
-        await q.message.reply_text(tr(lang, "reminders_stopped"))
-        return
-
 async def _onboarding_flow(context, user_id: int, lang: str) -> None:
     await asyncio.sleep(DELAY_WELCOME_INFO)
     await context.bot.send_message(
@@ -323,7 +302,6 @@ async def _onboarding_flow(context, user_id: int, lang: str) -> None:
         user_id,
         stage="awaiting_register",
         reminders_active=1,
-        first_reminder_sent=0,
         next_reminder_at=datetime.fromtimestamp(next_at, timezone.utc).isoformat(),
     )
 
@@ -335,7 +313,7 @@ async def ticker(context: ContextTypes.DEFAULT_TYPE) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT user_id, lang, first_reminder_sent, next_reminder_at "
+            "SELECT user_id, lang, next_reminder_at "
             "FROM users WHERE reminders_active=1 AND blocked=0 "
             "AND next_reminder_at IS NOT NULL"
         ) as cur:
@@ -349,31 +327,44 @@ async def ticker(context: ContextTypes.DEFAULT_TYPE) -> None:
         if due > now:
             continue
 
+        user_id = row["user_id"]
         lang = row["lang"]
-        text = (
-            tr(lang, "reminder_1") if row["first_reminder_sent"] == 0
-            else tr(lang, "reminder_n")
-        )
+
         try:
+            # Message 1: "Hey.."
+            await context.bot.send_message(chat_id=user_id, text=tr(lang, "rem_1"))
+            await asyncio.sleep(3)
+            
+            # Message 2: "Hello, are you online?"
+            await context.bot.send_message(chat_id=user_id, text=tr(lang, "rem_2"))
+            await asyncio.sleep(3)
+            
+            # Message 3: "You forget something again"
+            await context.bot.send_message(chat_id=user_id, text=tr(lang, "rem_3"))
+            await asyncio.sleep(3)
+            
+            # Message 4: "Message admin now..." (with register button)
             await context.bot.send_message(
-                chat_id=row["user_id"],
-                text=text,
-                reply_markup=reminder_keyboard(lang),
+                chat_id=user_id,
+                text=tr(lang, "rem_4"),
+                reply_markup=register_keyboard(lang),
             )
+
         except Forbidden:
-            await db_set(row["user_id"], blocked=1, reminders_active=0)
+            # User blocked the bot
+            await db_set(user_id, blocked=1, reminders_active=0)
             continue
         except RetryAfter as e:
             await asyncio.sleep(int(e.retry_after) + 1)
             continue
         except (BadRequest, NetworkError, TelegramError) as e:
-            logger.warning("Reminder to %s failed: %s", row["user_id"], e)
+            logger.warning("Reminder to %s failed: %s", user_id, e)
             continue
 
+        # Schedule next reminder in 30 minutes
         next_at = now.timestamp() + REMINDER_INTERVAL
         await db_set(
-            row["user_id"],
-            first_reminder_sent=1,
+            user_id,
             next_reminder_at=datetime.fromtimestamp(next_at, timezone.utc).isoformat(),
         )
 
@@ -393,12 +384,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 # ---------------------------------------------------------------------------
 async def post_init(app: Application) -> None:
     await db_init()
-    logger.warning(
-        "SQLite at %s is inside the container filesystem. Without a Railway "
-        "volume, user state and reminders RESET on every redeploy/restart. "
-        "Mount a volume and change DB_PATH in main.py to persist.",
-        DB_PATH,
-    )
     app.job_queue.run_repeating(
         ticker, interval=TICKER_INTERVAL, first=TICKER_INTERVAL, name="ticker"
     )
