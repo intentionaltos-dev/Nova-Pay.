@@ -40,7 +40,7 @@ if not TOKEN:
     raise SystemExit(1)
 
 # Timings (seconds)
-DELAY_ATGPAY = 10
+DELAY_WELCOME_INFO = 10
 DELAY_REGISTER_BUTTON = 30
 DELAY_FIRST_REMINDER = 240      # 4 minutes
 REMINDER_INTERVAL = 600         # 10 minutes
@@ -62,12 +62,12 @@ T = {
             "Thank you for your time. If you change your mind, send /start "
             "any time to begin again."
         ),
-        "atgpay": (
-            "<b>Welcome to ATG Pay!</b>\n\n"
+        "welcome_info": (
+            "<b>Welcome to NovaPay!</b>\n\n"
             "Our platform provides transactions in Indian Rupees (INR) and "
             "USDT, with a <b>4% transaction fee</b>.\n\n"
             "Our currently specified platform conversion quote is "
-            "<b>1 USDT = ₹108.50</b>. This is ATG Pay's quoted conversion "
+            "<b>1 USDT = ₹108.50</b>. This is NovaPay's quoted conversion "
             "rate at the time of writing; confirm the live rate on the "
             "registration page before transacting.\n\n"
             "We aim to provide fast transactions and 24/7 customer support.\n\n"
@@ -75,7 +75,7 @@ T = {
         ),
         "btn_register": "Click to Register",
         "register_note": (
-            "The button below opens ATG Pay's registration page. The link "
+            "The button below opens NovaPay's registration page. The link "
             "includes an invite code, which attributes your registration to "
             "this bot."
         ),
@@ -84,7 +84,7 @@ T = {
             "button below."
         ),
         "reminder_n": (
-            "Friendly reminder: you can complete your ATG Pay registration "
+            "Friendly reminder: you can complete your NovaPay registration "
             "using the button below. Use Stop Reminders to opt out."
         ),
         "btn_stop_reminders": "Stop Reminders",
@@ -98,7 +98,7 @@ T = {
         ),
         "about": (
             "<b>About NovaPay</b>\n\n"
-            "NovaPay provides information about the ATG Pay digital payments "
+            "NovaPay provides information about the NovaPay digital payments "
             "platform and helps users reach its registration page. NovaPay is "
             "not a bank, payment processor, or investment platform."
         ),
@@ -117,12 +117,12 @@ T = {
             "आपके समय के लिए धन्यवाद। यदि आप अपना मन बदलें, तो दोबारा "
             "शुरू करने के लिए /start भेजें।"
         ),
-        "atgpay": (
-            "<b>ATG Pay में आपका स्वागत है!</b>\n\n"
+        "welcome_info": (
+            "<b>NovaPay में आपका स्वागत है!</b>\n\n"
             "हमारा प्लेटफ़ॉर्म भारतीय रुपये (INR) और USDT में लेनदेन प्रदान "
             "करता है, जिसमें <b>4% ट्रांजैक्शन फीस</b> है।\n\n"
             "हमारा वर्तमान में निर्दिष्ट प्लेटफ़ॉर्म रूपांतरण कोट है "
-            "<b>1 USDT = ₹108.50</b>। यह लिखे जाने के समय ATG Pay का कोट "
+            "<b>1 USDT = ₹108.50</b>। यह लिखे जाने के समय NovaPay का कोट "
             "किया गया रूपांतरण दर है; लेनदेन से पहले रजिस्ट्रेशन पेज पर "
             "लाइव दर की पुष्टि करें।\n\n"
             "हमारा लक्ष्य तेज़ लेनदेन और 24/7 ग्राहक सहायता प्रदान करना है।\n\n"
@@ -130,7 +130,7 @@ T = {
         ),
         "btn_register": "रजिस्टर करने के लिए क्लिक करें",
         "register_note": (
-            "नीचे दिया गया बटन ATG Pay के रजिस्ट्रेशन पेज को खोलता है। "
+            "नीचे दिया गया बटन NovaPay के रजिस्ट्रेशन पेज को खोलता है। "
             "लिंक में एक इनवाइट कोड शामिल है, जो आपके रजिस्ट्रेशन को इस "
             "बॉट से जोड़ता है।"
         ),
@@ -139,7 +139,7 @@ T = {
             "दिए गए बटन का उपयोग करके अभी रजिस्टर करें।"
         ),
         "reminder_n": (
-            "याद दिलाना: आप नीचे दिए गए बटन का उपयोग करके अपना ATG Pay "
+            "याद दिलाना: आप नीचे दिए गए बटन का उपयोग करके अपना NovaPay "
             "रजिस्ट्रेशन पूरा कर सकते हैं। बंद करने के लिए 'रिमाइंडर "
             "रोकें' दबाएँ।"
         ),
@@ -154,7 +154,7 @@ T = {
         ),
         "about": (
             "<b>NovaPay के बारे में</b>\n\n"
-            "NovaPay ATG Pay डिजिटल पेमेंट प्लेटफ़ॉर्म के बारे में जानकारी "
+            "NovaPay डिजिटल पेमेंट प्लेटफ़ॉर्म के बारे में जानकारी "
             "देता है और उपयोगकर्ताओं को उसके रजिस्ट्रेशन पेज तक पहुँचने "
             "में मदद करता है। NovaPay कोई बैंक, पेमेंट प्रोसेसर या निवेश "
             "प्लेटफ़ॉर्म नहीं है।"
@@ -308,9 +308,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
 async def _onboarding_flow(context, user_id: int, lang: str) -> None:
-    await asyncio.sleep(DELAY_ATGPAY)
+    await asyncio.sleep(DELAY_WELCOME_INFO)
     await context.bot.send_message(
-        chat_id=user_id, text=tr(lang, "atgpay"), parse_mode=ParseMode.HTML
+        chat_id=user_id, text=tr(lang, "welcome_info"), parse_mode=ParseMode.HTML
     )
     await asyncio.sleep(DELAY_REGISTER_BUTTON)
     await context.bot.send_message(
